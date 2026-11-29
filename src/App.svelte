@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import {
-    Keyflow, Button, SubKeyframe, keypath_visibility, min_box, set_theme_id, state_theme, themes
+    Keyflow, Button, StaticButton, SubKeyframe, InputFrame, create_input_frame, input_frame_manager,
+    keypath_visibility, min_box, set_theme_id, state_theme, themes
   } from '@legitminh/keyflow';
   import '@legitminh/keyflow/styles.css';
   import ClockRow from './ClockRow.svelte';
@@ -60,30 +61,55 @@
   }
 
   /** Apply a clock-list edit while keeping the same clock at the same point in its countdown. */
-  function edit(change: () => void, keep: (index: number) => number) {
-    const from = position;
+  function edit(change: () => void) {
+    const from = position, id = clocks[from.index]?.id;
     change();
     if (start === null && paused === null) return;
     const list = clocks.map((clock) => clock.seconds);
-    const index = Math.min(Math.max(0, keep(from.index)), list.length - 1);
-    const offset = keep(from.index) === from.index ? Math.min(from.offset, Math.max(0, list[index] - 1)) : 0;
-    const at = clock_start(list, index) + offset;
+    let index = clocks.findIndex((clock) => clock.id === id), offset = from.offset;
+    // The current clock was removed: carry on from the start of the one that took its place.
+    if (index < 0) { index = from.index < clocks.length ? from.index : 0; offset = 0; }
+    move_pointer(clock_start(list, index) + Math.min(offset, Math.max(0, list[index] - 1)));
+  }
+  /** Put the cycle at `at` seconds, keeping it running or paused. */
+  function move_pointer(at: number) {
     if (start !== null) start = Math.round(Date.now() / 1000 - at);
     else paused = at;
   }
   function set_seconds(id: number, seconds: number) {
-    edit(() => { const clock = clocks.find((c) => c.id === id); if (clock) clock.seconds = seconds; }, (i) => i);
+    edit(() => { const clock = clocks.find((c) => c.id === id); if (clock) clock.seconds = seconds; });
   }
   function add_clock() {
     const seconds = durations.at(-1) ?? DEFAULT_CLOCKS[0];
-    edit(() => clocks.push({ id: next_id++, seconds }), (i) => i);
+    edit(() => clocks.push({ id: next_id++, seconds }));
     view = clocks.length - 1;
   }
-  function remove_clock(id: number) {
-    const removed = clocks.findIndex((c) => c.id === id);
-    edit(() => clocks.splice(removed, 1), (i) => (i === removed ? (removed >= clocks.length ? 0 : removed) : i > removed ? i - 1 : i));
-    if (view !== null) view = Math.min(view, clocks.length - 1);
+  function remove_clock(index: number) {
+    edit(() => clocks.splice(index, 1));
+    view = Math.min(index, clocks.length - 1);
   }
+  function move_clock(index: number, by: number) {
+    const to = index + by;
+    if (to < 0 || to >= clocks.length) return;
+    edit(() => { const [clock] = clocks.splice(index, 1); clocks.splice(to, 0, clock); });
+    view = to;
+  }
+  function start_here(index: number) {
+    move_pointer(clock_start(durations, index));
+    view = null;
+  }
+
+  // ---- clock editing frame ----
+  // Toolbar and clock editing are separate input frames: the toolbar's keys are inactive
+  // while editing clocks, and only the clock in the middle of the roller can be edited.
+  const clock_frame = create_input_frame({ name: 'clocks' });
+  const frames = input_frame_manager.stack;
+  const editing = $derived($frames.includes(clock_frame));
+  function edit_clocks(index = center) {
+    view = index;
+    input_frame_manager.push(clock_frame);
+  }
+  const done_editing = () => { if (editing) input_frame_manager.pop(); };
 
   let copied = $state(false);
   async function copy_link() {
@@ -150,7 +176,7 @@
     if (last && (last.cycle !== here.cycle || last.index !== here.index)) {
       if (!audio_ready()) ring_now();
       notify(last.index, here.index);
-      view = null;
+      if (!editing) view = null;
     }
     last = here;
   }
@@ -230,6 +256,14 @@
 <Keyflow options={{ storagePrefix: PREFIX, keypathVisible: 'auto', themeId: 'system', minBox: DEFAULT_BOX, lockstep: false }}>
   <div class="app">
     <header class="toolbar">
+      {#if editing}
+      <InputFrame frame={clock_frame}>
+        <span class="title">editing clock {center + 1}</span>
+        <StaticButton keys="escape" on_close={done_editing}>back</StaticButton>
+        <Button on_close={() => roll(-1)}>previous clock</Button>
+        <Button on_close={() => roll(1)}>next clock</Button>
+      </InputFrame>
+      {:else}
       <span class="title">pomodoro</span>
       {#if running}
         <Button on_close={pause}>pause</Button>
@@ -238,6 +272,7 @@
       {/if}
       <Button on_close={restart}>restart</Button>
       <Button on_close={add_clock}>add clock</Button>
+      <Button on_close={() => edit_clocks()}>edit clocks</Button>
       <Button on_close={() => roll(-1)}>roll up</Button>
       <Button on_close={() => roll(1)}>roll down</Button>
       <Button on_close={copy_link}>{copied ? 'copied' : 'copy link'}</Button>
@@ -286,6 +321,7 @@
           </section>
         {/snippet}
       </SubKeyframe>
+      {/if}
     </header>
 
     <main class="drum" bind:clientHeight={drum_height} onwheel={on_wheel}
@@ -294,12 +330,17 @@
       {#each clocks as clock, index (clock.id)}
         {@const place = placement(index)}
         <div class="slot" class:hidden={place.hidden} style={place.style} bind:offsetHeight={row_heights[index]}>
-          <ClockRow {index} seconds={clock.seconds} current={index === position.index}
-            progress={index === position.index ? progress : 0} {remaining} {thickness}
-            can_remove={clocks.length > 1}
-            onchange={(seconds) => set_seconds(clock.id, seconds)}
-            onremove={() => remove_clock(clock.id)}
-            onfocus={() => (view = index)} />
+          <InputFrame frame={clock_frame}>
+            <ClockRow {index} count={clocks.length} seconds={clock.seconds} current={index === position.index}
+              editable={editing && index === center}
+              progress={index === position.index ? progress : 0} {remaining} {thickness}
+              onchange={(seconds) => set_seconds(clock.id, seconds)}
+              onremove={() => remove_clock(index)}
+              onmove={(by) => move_clock(index, by)}
+              onstarthere={() => start_here(index)}
+              onfocus={() => (view = index)}
+              onpick={() => (editing ? (view = index) : edit_clocks(index))} />
+          </InputFrame>
         </div>
       {/each}
     </main>
