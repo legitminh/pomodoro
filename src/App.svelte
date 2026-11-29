@@ -251,6 +251,9 @@
   const scale_box = (factor: number) => min_box.set(Math.min(128, Math.max(24, Math.round(min_box.value * factor))));
   const theme_ids: (number | 'system')[] = [...themes.map((_, i) => i), 'system'];
   const mark = (on: boolean) => (on ? ' ✓' : '');
+  // Keyflow's built-in theme names are the old site's toggle labels ("dark" is the light palette),
+  // so label each theme by the scheme it actually applies.
+  const theme_label = (id: number) => themes[id].colorScheme ?? themes[id].name;
 </script>
 
 <Keyflow options={{ storagePrefix: PREFIX, keypathVisible: 'auto', themeId: 'system', minBox: DEFAULT_BOX, lockstep: false }}>
@@ -286,7 +289,7 @@
             <div class="row">
               {#each theme_ids as id (id)}
                 <Button on_close={() => set_theme_id(id)}>
-                  {id === 'system' ? 'system' : themes[id].name}{mark(state_theme.theme_id === id)}
+                  {id === 'system' ? 'system' : theme_label(id)}{mark(state_theme.theme_id === id)}
                 </Button>
               {/each}
             </div>
