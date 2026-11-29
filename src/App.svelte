@@ -8,6 +8,7 @@
   import ClockRow from './ClockRow.svelte';
   import { clock_start, config_search, countdown, describe, locate, read_config, DEFAULT_CLOCKS } from './config';
   import { audio, audio_ready, cancel_rings, ring_now, schedule_rings } from './bell';
+  import * as notifications from './notify';
 
   const PREFIX = 'pomodoro:';
   // Phones get a smaller first-run box so the toolbar and a clock fit on screen.
@@ -121,21 +122,18 @@
   }
 
   // ---- notifications ----
-  let permission = $state<NotificationPermission | 'unsupported'>(
-    typeof Notification === 'undefined' ? 'unsupported' : Notification.permission
-  );
+  let permission = $state(notifications.permission());
   function request_notifications() {
-    if (permission !== 'default') return;
-    void Notification.requestPermission().then((p) => (permission = p));
+    void notifications.request().then((p) => (permission = p));
   }
   function notify(done: number, next: number) {
-    if (permission !== 'granted') return;
-    try {
-      new Notification(`${describe(durations[done])} clock ran out`, {
-        body: `starting the ${describe(durations[next])} clock now`,
-        tag: 'pomodoro'
-      });
-    } catch { /* some mobile browsers only allow notifications from a service worker */ }
+    void notifications.show(`${describe(durations[done])} clock ran out`, `starting the ${describe(durations[next])} clock now`);
+  }
+  let test_result = $state('');
+  async function test_notification() {
+    permission = await notifications.request();
+    const shown = await notifications.show('notifications work', 'you will get one like this whenever a clock runs out');
+    test_result = shown ? 'sent: if nothing appeared, allow your browser in your OS notification settings' : 'could not send';
   }
 
   // ---- ticking, rings and transitions ----
@@ -185,15 +183,17 @@
     let frame = 0;
     const loop = () => { tick(); frame = requestAnimationFrame(loop); };
     loop();
-    // rAF stops in background tabs; the interval keeps transitions and notifications going.
-    const interval = setInterval(tick, 500);
+    // rAF stops in background tabs; the worker ticker keeps transitions and notifications going.
+    const stop_ticker = notifications.background_ticker(tick, 500);
+    notifications.watch_permission((p) => (permission = p));
+    if (permission === 'granted') void notifications.request();
     // Browsers only start audio after a gesture, so a running link opened fresh unlocks on first input.
     const unlock = () => audio();
     window.addEventListener('pointerdown', unlock);
     window.addEventListener('keydown', unlock);
     return () => {
       cancelAnimationFrame(frame);
-      clearInterval(interval);
+      stop_ticker();
       window.removeEventListener('pointerdown', unlock);
       window.removeEventListener('keydown', unlock);
     };
@@ -315,12 +315,10 @@
             <h2>sound and notifications</h2>
             <div class="row">
               <Button on_close={ring_now}>test ring</Button>
-              {#if permission === 'default'}
-                <Button on_close={request_notifications}>allow notifications</Button>
-              {:else}
-                <span class="value">notifications {permission === 'granted' ? 'allowed' : permission === 'denied' ? 'blocked in browser settings' : 'not supported'}</span>
-              {/if}
+              <Button on_close={test_notification}>test notification</Button>
+              <span class="value">notifications {permission === 'granted' ? 'allowed' : permission === 'denied' ? 'blocked: allow them in this site\'s browser settings' : permission === 'default' ? 'not allowed yet' : 'not supported'}</span>
             </div>
+            {#if test_result}<p class="value">{test_result}</p>{/if}
           </section>
         {/snippet}
       </SubKeyframe>
