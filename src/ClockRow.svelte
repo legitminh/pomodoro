@@ -3,7 +3,8 @@
   its actions. The current clock gets an outline that fills clockwise from the top-left corner.
 -->
 <script lang="ts">
-  import { Button, NumberBox } from '@legitminh/keyflow';
+  import { Button } from '@legitminh/keyflow';
+  import DurationField from './DurationField.svelte';
   import { countdown, describe } from './config';
 
   let { index, count, seconds, current, editable, progress, remaining, thickness,
@@ -45,9 +46,9 @@
     <span class="fields" role="group" aria-label="clock {index + 1}, {describe(seconds)}">
       <span class="number" aria-hidden="true">{index + 1}</span>
       {#if editable}
-        <NumberBox value={h} min={0} max={99} label="hours" width="3ch" format={pad} onchange={(v) => set(v, m, s)} /><span class="unit">h</span>
-        <NumberBox value={m} min={0} max={59} label="minutes" width="3ch" format={pad} onchange={(v) => set(h, v, s)} /><span class="unit">m</span>
-        <NumberBox value={s} min={0} max={59} label="seconds" width="3ch" format={pad} onchange={(v) => set(h, m, v)} /><span class="unit">s</span>
+        <DurationField value={h} max={99} label="hours" onchange={(v) => set(v, m, s)} /><span class="unit">h</span>
+        <DurationField value={m} max={59} label="minutes" onchange={(v) => set(h, v, s)} /><span class="unit">m</span>
+        <DurationField value={s} max={59} label="seconds" onchange={(v) => set(h, m, v)} /><span class="unit">s</span>
       {:else}
         <span class="plain">{pad(h)}</span><span class="unit">h</span>
         <span class="plain">{pad(m)}</span><span class="unit">m</span>
