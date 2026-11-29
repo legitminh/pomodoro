@@ -9,6 +9,7 @@
   import { clock_start, config_search, countdown, describe, locate, read_config, DEFAULT_CLOCKS } from './config';
   import { audio, audio_ready, cancel_rings, ring_now, schedule_rings } from './bell';
   import * as notifications from './notify';
+  import { announce, voice_supported } from './voice';
 
   const PREFIX = 'pomodoro:';
   // Phones get a smaller first-run box so the toolbar and a clock fit on screen.
@@ -162,17 +163,18 @@
   function tick() {
     now = Date.now();
     // Keep the next hour of rings queued on the audio clock.
-    const key = `${start}|${durations.join(',')}|${audio_ready()}`;
+    const key = `${start}|${durations.join(',')}|${audio_ready()}|${sound}`;
     if (key !== schedule_key || now > scheduled_until - 600_000) {
       schedule_key = key;
       scheduled_until = now + 3600_000;
-      if (start === null) cancel_rings();
+      if (start === null || sound !== 'ring') cancel_rings();
       else schedule_rings(upcoming());
     }
     if (start === null) { last = null; return; }
     const here = { cycle: position.cycle, index: position.index };
     if (last && (last.cycle !== here.cycle || last.index !== here.index)) {
-      if (!audio_ready()) ring_now();
+      if (sound === 'voice') announce(durations[last.index], durations[here.index]);
+      else if (!audio_ready()) ring_now();
       notify(last.index, here.index);
       if (!editing) view = null;
     }
@@ -244,6 +246,23 @@
     catch { return DEFAULT_THICKNESS; }
   };
   let thickness = $state(read_thickness());
+
+  type Sound = 'ring' | 'voice';
+  const read_sound = (): Sound => {
+    try { return localStorage.getItem(PREFIX + 'sound') === 'voice' && voice_supported() ? 'voice' : 'ring'; }
+    catch { return 'ring'; }
+  };
+  /** What plays when a clock runs out: a bell, or a spoken "x timer ended, y timer starting". */
+  let sound = $state<Sound>(read_sound());
+  function set_sound(next: Sound) {
+    sound = next;
+    try { localStorage.setItem(PREFIX + 'sound', next); } catch { /* storage blocked */ }
+    test_sound();
+  }
+  function test_sound() {
+    if (sound === 'voice') announce(durations[position.index], durations[(position.index + 1) % durations.length]);
+    else ring_now();
+  }
   function set_thickness(px: number) {
     thickness = Math.max(1, Math.min(24, Math.round(px)));
     try { localStorage.setItem(PREFIX + 'line_thickness', String(thickness)); } catch { /* storage blocked */ }
@@ -312,9 +331,16 @@
               <Button on_close={() => set_thickness(thickness + 1)}>thicker</Button>
               <Button on_close={() => set_thickness(DEFAULT_THICKNESS)}>reset thickness</Button>
             </div>
-            <h2>sound and notifications</h2>
+            <h2>sound when a clock runs out</h2>
             <div class="row">
-              <Button on_close={ring_now}>test ring</Button>
+              <Button on_close={() => set_sound('ring')}>ring{mark(sound === 'ring')}</Button>
+              {#if voice_supported()}
+                <Button on_close={() => set_sound('voice')}>voiced announcement{mark(sound === 'voice')}</Button>
+              {/if}
+              <Button on_close={test_sound}>test sound</Button>
+            </div>
+            <h2>notifications</h2>
+            <div class="row">
               <Button on_close={test_notification}>test notification</Button>
               <span class="value">notifications {permission === 'granted' ? 'allowed' : permission === 'denied' ? 'blocked: allow them in this site\'s browser settings' : permission === 'default' ? 'not allowed yet' : 'not supported'}</span>
             </div>
