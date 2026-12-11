@@ -28,21 +28,29 @@ function utterance(text: string) {
 }
 
 let pending: ReturnType<typeof setTimeout> | undefined;
+let finish: (() => void) | undefined;
 
-/** Speak each sentence in turn with a clear pause between them. */
-export function say(...sentences: string[]) {
-  if (!voice_supported()) return;
+/** Speak each sentence in turn with a clear pause between them; resolves when done or cut off. */
+export function say(...sentences: string[]): Promise<void> {
+  if (!voice_supported()) return Promise.resolve();
   clearTimeout(pending);
+  finish?.();
   speechSynthesis.cancel();
-  const next = (i: number) => {
-    if (i >= sentences.length) return;
-    const spoken = utterance(sentences[i]);
-    spoken.onend = () => { pending = setTimeout(() => next(i + 1), SENTENCE_PAUSE_MS); };
-    speechSynthesis.speak(spoken);
-  };
-  next(0);
+  return new Promise((resolve) => {
+    const done = (finish = () => { if (finish === done) finish = undefined; resolve(); });
+    const next = (i: number) => {
+      if (finish !== done) return;
+      if (i >= sentences.length) { done(); return; }
+      const spoken = utterance(sentences[i]);
+      spoken.onend = () => { pending = setTimeout(() => next(i + 1), SENTENCE_PAUSE_MS); };
+      spoken.onerror = () => done();
+      speechSynthesis.speak(spoken);
+    };
+    next(0);
+  });
 }
 
-/** "28 minute timer ended." … "4 minute timer starting." */
-export const announce = (ended: number, starting: number) =>
-  say(`${spoken(ended)} timer ended.`, `${spoken(starting)} timer starting.`);
+/** `28 minute timer`, `28 minute count up`, `endless count up`. */
+export const spoken_clock = (clock: { kind: 'down' | 'up'; seconds: number }) =>
+  clock.kind === 'down' ? `${spoken(clock.seconds)} timer`
+    : clock.seconds ? `${spoken(clock.seconds)} count up` : 'endless count up';

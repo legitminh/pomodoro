@@ -1,48 +1,93 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick as settle } from 'svelte';
   import {
-    Keyflow, Button, StaticButton, SubKeyframe, InputFrame, create_input_frame, input_frame_manager,
+    Keyflow, Document, Button, SubKeyframe, InputFrame, create_input_frame, input_frame_manager,
     keypath_visibility, min_box, set_theme_id, state_theme, themes
   } from '@legitminh/keyflow';
   import '@legitminh/keyflow/styles.css';
-  import ClockRow from './ClockRow.svelte';
-  import { clock_start, config_search, countdown, describe, locate, read_config, DEFAULT_CLOCKS } from './config';
-  import { audio, audio_ready, cancel_rings, ring_now, schedule_rings } from './bell';
+  import Cylinder from './Cylinder.svelte';
+  import StreamNav, { type Action } from './StreamNav.svelte';
+  import ClockEditor from './ClockEditor.svelte';
+  import {
+    type Clock, clock_start, config_search, describe, describe_clock, locate, read_config, reading, span,
+    total_span, NEW_CLOCK
+  } from './config';
+  import { audio, ring_now, RING_MS } from './bell';
   import * as notifications from './notify';
-  import { announce, voice_supported } from './voice';
+  import { say, spoken_clock, voice_supported } from './voice';
+  import { create_announcer, type Entry } from './announcer';
 
   const PREFIX = 'pomodoro:';
-  // Phones get a smaller first-run box so the toolbar and a clock fit on screen.
+  // Phones get a smaller first-run box so the toolbar and a stream fit on screen.
   const DEFAULT_BOX = typeof matchMedia !== 'undefined' && matchMedia('(max-width: 600px)').matches ? 32 : 40;
-  const DEFAULT_THICKNESS = 4;
+  const DEFAULT_THICKNESS = 3;
+  const DEFAULT_VISIBLE = 3600;
+  /** How long the cylinder takes to turn to a skipped-to clock. */
+  const TURN_MS = typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 900;
 
   // ---- state (mirrored into the URL) ----
+  type LiveClock = Clock & { id: number };
+  type LiveStream = { id: number; clocks: LiveClock[]; shift: number };
   const initial = read_config();
   let next_id = 0;
-  let clocks = $state(initial.clocks.map((seconds) => ({ id: next_id++, seconds })));
-  /** Unix seconds the cycle started, while running. */
+  const live_clock = (clock: Clock): LiveClock => ({ id: next_id++, kind: clock.kind, seconds: clock.seconds });
+  let streams = $state<LiveStream[]>(initial.streams.map((stream) => ({
+    id: next_id++, clocks: stream.clocks.map(live_clock), shift: stream.shift
+  })));
+  /** Unix seconds every stream started, while running. */
   let start = $state<number | null>(initial.start);
-  /** Seconds into the cycle, while paused. */
+  /** Seconds elapsed, while paused. */
   let paused = $state<number | null>(initial.paused);
   let now = $state(Date.now());
 
-  const durations = $derived(clocks.map((clock) => clock.seconds));
   const running = $derived(start !== null);
   const elapsed = $derived(start !== null ? Math.max(0, now / 1000 - start) : (paused ?? 0));
-  const position = $derived(locate(durations, elapsed));
-  const remaining = $derived(Math.max(0, (durations[position.index] ?? 0) - position.offset));
-  const progress = $derived(durations[position.index] ? position.offset / durations[position.index] : 0);
+  /** Each stream's place in time. */
+  const live = $derived(streams.map((stream) => {
+    const spans = stream.clocks.map(span);
+    const at = elapsed + stream.shift;
+    return { spans, at, position: locate(spans, at) };
+  }));
 
+  const search = $derived(config_search({
+    streams: streams.map((stream) => ({ clocks: stream.clocks, shift: stream.shift })),
+    start, paused: paused === null ? null : Math.floor(paused)
+  }));
   $effect(() => {
-    const search = config_search({ clocks: durations, start, paused: paused === null ? null : Math.floor(paused) });
     if (search !== location.search) history.replaceState(history.state, '', search + location.hash);
   });
 
   $effect(() => {
-    document.title = running
-      ? `${countdown(remaining)} · clock ${position.index + 1} · pomodoro`
-      : 'pomodoro';
+    const first = streams[0], place = live[0];
+    const clock = first?.clocks[place?.position.index ?? 0];
+    document.title = running && clock ? `${reading(clock, place.position.offset)} · pomodoro` : 'pomodoro';
   });
+
+  // ---- turning the cylinder ----
+  /** A slice still turning toward a skip: its front lags `from` seconds behind its stream's time. */
+  let turns = $state<Record<number, { from: number; at: number }>>({});
+  const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2);
+  function view_of(index: number) {
+    const turn = turns[streams[index].id], at = live[index].at;
+    if (!turn || !TURN_MS) return at;
+    const t = Math.min(1, (now - turn.at) / TURN_MS);
+    return at + turn.from * (1 - ease(t));
+  }
+  /** Seconds to add to a stream's shift so it reads `target` now, kept small for looping streams. */
+  function shift_for(spans: number[], target: number) {
+    let shift = Math.ceil(target - elapsed);
+    const total = total_span(spans);
+    if (Number.isFinite(total) && total > 0) shift = ((shift % total) + total) % total;
+    return shift;
+  }
+  /** Move stream `index` to read `target`, turning its slice forward to get there. */
+  function move_stream(index: number, target: number) {
+    const stream = streams[index], { spans, at } = live[index];
+    stream.shift = shift_for(spans, target);
+    const after = elapsed + stream.shift, total = total_span(spans);
+    const ahead = Number.isFinite(total) && total > 0 ? (((after - at) % total) + total) % total : after - at;
+    turns[stream.id] = { from: -ahead, at: Date.now() };
+  }
 
   // ---- controls ----
   function play() {
@@ -50,68 +95,109 @@
     request_notifications();
     start = Math.round(Date.now() / 1000 - (paused ?? 0));
     paused = null;
-    view = null;
   }
   function pause() {
     paused = elapsed;
     start = null;
   }
+  /** Every stream back to the start of its first clock. */
   function restart() {
+    const was = live.map((place) => place.at);
     if (running) start = Math.round(Date.now() / 1000);
     else paused = null;
-    view = null;
+    streams.forEach((stream, index) => {
+      const total = total_span(live[index].spans);
+      const ahead = Number.isFinite(total) && total > 0 ? (total - (((was[index] % total) + total) % total)) % total : -was[index];
+      stream.shift = 0;
+      turns[stream.id] = { from: -ahead, at: Date.now() };
+    });
   }
 
-  /** Apply a clock-list edit while keeping the same clock at the same point in its countdown. */
-  function edit(change: () => void) {
-    const from = position, id = clocks[from.index]?.id;
-    change();
-    if (start === null && paused === null) return;
-    const list = clocks.map((clock) => clock.seconds);
-    let index = clocks.findIndex((clock) => clock.id === id), offset = from.offset;
-    // The current clock was removed: carry on from the start of the one that took its place.
-    if (index < 0) { index = from.index < clocks.length ? from.index : 0; offset = 0; }
-    move_pointer(clock_start(list, index) + Math.min(offset, Math.max(0, list[index] - 1)));
+  /** Apply a clock-list edit while keeping the same clock at the same point in its run. */
+  function edit_stream(index: number, change: (stream: LiveStream) => void) {
+    const stream = streams[index], from = live[index].position, id = stream.clocks[from.index]?.id;
+    change(stream);
+    const spans = stream.clocks.map(span);
+    let at = stream.clocks.findIndex((clock) => clock.id === id), offset = from.offset;
+    // The running clock was removed: carry on from the start of the one that took its place.
+    if (at < 0) { at = Math.min(from.index, stream.clocks.length - 1); offset = 0; }
+    offset = Math.min(offset, Math.max(0, spans[at] - 1));
+    stream.shift = shift_for(spans, clock_start(spans, at) + offset);
   }
-  /** Put the cycle at `at` seconds, keeping it running or paused. */
-  function move_pointer(at: number) {
-    if (start !== null) start = Math.round(Date.now() / 1000 - at);
-    else paused = at;
+  function set_clock(stream_index: number, id: number, clock: Clock) {
+    edit_stream(stream_index, (stream) => {
+      const target = stream.clocks.find((c) => c.id === id);
+      if (target) { target.kind = clock.kind; target.seconds = clock.seconds; }
+    });
   }
-  function set_seconds(id: number, seconds: number) {
-    edit(() => { const clock = clocks.find((c) => c.id === id); if (clock) clock.seconds = seconds; });
+  function insert_clock(stream_index: number, at: number) {
+    const clock = live_clock(NEW_CLOCK);
+    edit_stream(stream_index, (stream) => stream.clocks.splice(at, 0, clock));
+    open_editor(stream_index, clock.id);
   }
-  function add_clock() {
-    const seconds = durations.at(-1) ?? DEFAULT_CLOCKS[0];
-    edit(() => clocks.push({ id: next_id++, seconds }));
-    view = clocks.length - 1;
+  function delete_clock(stream_index: number, at: number) {
+    if (streams[stream_index].clocks.length <= 1) return;
+    edit_stream(stream_index, (stream) => stream.clocks.splice(at, 1));
   }
-  function remove_clock(index: number) {
-    edit(() => clocks.splice(index, 1));
-    view = Math.min(index, clocks.length - 1);
+  function skip_to(stream_index: number, at: number) {
+    move_stream(stream_index, clock_start(live[stream_index].spans, at));
   }
-  function move_clock(index: number, by: number) {
-    const to = index + by;
-    if (to < 0 || to >= clocks.length) return;
-    edit(() => { const [clock] = clocks.splice(index, 1); clocks.splice(to, 0, clock); });
-    view = to;
+  function add_stream() {
+    const clock = live_clock(NEW_CLOCK);
+    const stream: LiveStream = { id: next_id++, clocks: [clock], shift: 0 };
+    stream.shift = shift_for([span(clock)], 0);
+    streams.push(stream);
+    open_editor(streams.length - 1, clock.id);
   }
-  function start_here(index: number) {
-    move_pointer(clock_start(durations, index));
-    view = null;
+  function remove_stream(index: number) {
+    if (streams.length > 1) streams.splice(index, 1);
   }
 
-  // ---- clock editing frame ----
-  // Toolbar and clock editing are separate input frames: the toolbar's keys are inactive
-  // while editing clocks, and only the clock in the middle of the roller can be edited.
-  const clock_frame = create_input_frame({ name: 'clocks' });
-  const frames = input_frame_manager.stack;
-  const editing = $derived($frames.includes(clock_frame));
-  function edit_clocks(index = center) {
-    view = index;
-    input_frame_manager.push(clock_frame);
+  // ---- views: normal, nav (pick a clock or a gap) and edit ----
+  // Each is its own input frame, so only the open view's keys respond.
+  type Mode = { kind: 'nav'; stream: number; action: Action } | { kind: 'edit'; stream: number; clock: number };
+  let mode = $state<Mode | null>(null);
+  const nav_frame = create_input_frame({ name: 'pick a clock' });
+  const edit_frame = create_input_frame({ name: 'edit clock' });
+  const mode_index = $derived(mode ? streams.findIndex((s) => s.id === mode!.stream) : -1);
+  const cylinders: Record<number, Cylinder> = $state({});
+  const sections: Record<number, HTMLElement> = $state({});
+
+  function close_view() {
+    if (mode?.kind === 'nav') input_frame_manager.pop();
+    if (mode?.kind === 'edit') input_frame_manager.pop();
+    mode = null;
   }
-  const done_editing = () => { if (editing) input_frame_manager.pop(); };
+  async function reveal(stream_id: number) {
+    await settle();
+    sections[stream_id]?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+  function open_nav(index: number, action: Action) {
+    close_view();
+    mode = { kind: 'nav', stream: streams[index].id, action };
+    input_frame_manager.push(nav_frame);
+    void reveal(streams[index].id);
+  }
+  function open_editor(index: number, clock: number) {
+    close_view();
+    mode = { kind: 'edit', stream: streams[index].id, clock };
+    input_frame_manager.push(edit_frame);
+    void reveal(streams[index].id);
+  }
+  function pick(index: number) {
+    if (mode?.kind !== 'nav') return;
+    const action = mode.action, stream_index = mode_index;
+    if (action === 'insert') { insert_clock(stream_index, index); return; }
+    close_view();
+    if (action === 'delete') delete_clock(stream_index, index);
+    else if (action === 'edit') open_editor(stream_index, streams[stream_index].clocks[index].id);
+    else skip_to(stream_index, index);
+  }
+  function add_clock(index: number) {
+    const clock = live_clock(NEW_CLOCK);
+    edit_stream(index, (stream) => stream.clocks.push(clock));
+    open_editor(index, clock.id);
+  }
 
   let copied = $state(false);
   async function copy_link() {
@@ -122,13 +208,10 @@
     } catch { /* clipboard blocked: the address bar still holds the link */ }
   }
 
-  // ---- notifications ----
+  // ---- notifications and sound, one at a time ----
   let permission = $state(notifications.permission());
   function request_notifications() {
     void notifications.request().then((p) => (permission = p));
-  }
-  function notify(done: number, next: number) {
-    void notifications.show(`${describe(durations[done])} clock ran out`, `starting the ${describe(durations[next])} clock now`);
   }
   let test_result = $state('');
   async function test_notification() {
@@ -136,50 +219,43 @@
     const shown = await notifications.show('notifications work', 'you will get one like this whenever a clock runs out');
     test_result = shown ? 'sent: if nothing appeared, allow your browser in your OS notification settings' : 'could not send';
   }
-
-  // ---- ticking, rings and transitions ----
-  let last: { cycle: number; index: number } | null = null;
-  let scheduled_until = 0;
-  let schedule_key = '';
-
-  /** Wall-clock times (ms) of the clock changes in the next hour. */
-  function upcoming(): number[] {
-    if (start === null) return [];
-    const list = durations, total = list.reduce((a, b) => a + b, 0);
-    if (total <= 0) return [];
-    const horizon = Date.now() + 3600_000, times: number[] = [];
-    const from = locate(list, Date.now() / 1000 - start);
-    let at = start + from.cycle * total + clock_start(list, from.index);
-    for (let i = from.index, guard = 0; guard < 500; guard++) {
-      at += list[i];
-      i = (i + 1) % list.length;
-      const ms = at * 1000;
-      if (ms > horizon) break;
-      if (ms > Date.now() && times.at(-1) !== ms) times.push(ms);
-    }
-    return times;
+  const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+  function sound_only(entry: Entry) {
+    return sound === 'voice' ? say(...entry.speech) : (ring_now(), wait(RING_MS));
   }
+  const announcer = create_announcer((entry) => {
+    void notifications.show(entry.title, entry.body);
+    return sound_only(entry);
+  });
+  function announce(stream_index: number, ended: Clock, starting: Clock) {
+    const many = streams.length > 1, name = `stream ${stream_index + 1}`;
+    announcer.push({
+      title: `${describe_clock(ended)} ended`,
+      body: `${many ? name + ': ' : ''}starting the ${describe_clock(starting)} now`,
+      speech: [`${many ? name + '. ' : ''}${spoken_clock(ended)} ended.`, `${spoken_clock(starting)} starting.`]
+    });
+  }
+
+  // ---- ticking and transitions ----
+  /** Last clock seen per stream id, to spot a clock running out. */
+  let last = new Map<number, { cycle: number; index: number }>();
 
   function tick() {
     now = Date.now();
-    // Keep the next hour of rings queued on the audio clock.
-    const key = `${start}|${durations.join(',')}|${audio_ready()}|${sound}`;
-    if (key !== schedule_key || now > scheduled_until - 600_000) {
-      schedule_key = key;
-      scheduled_until = now + 3600_000;
-      if (start === null || sound !== 'ring') cancel_rings();
-      else schedule_rings(upcoming());
-    }
-    if (start === null) { last = null; return; }
-    const here = { cycle: position.cycle, index: position.index };
-    if (last && (last.cycle !== here.cycle || last.index !== here.index)) {
-      if (sound === 'voice') announce(durations[last.index], durations[here.index]);
-      else if (!audio_ready()) ring_now();
-      notify(last.index, here.index);
-      if (!editing) view = null;
-    }
-    last = here;
+    announcer.pump();
+    if (start === null) { last.clear(); return; }
+    streams.forEach((stream, index) => {
+      const { cycle, index: at } = live[index].position, before = last.get(stream.id);
+      if (before && (before.cycle !== cycle || before.index !== at)) {
+        const ended = stream.clocks[(at - 1 + stream.clocks.length) % stream.clocks.length];
+        if (ended && stream.clocks[at]) announce(index, ended, stream.clocks[at]);
+      }
+      last.set(stream.id, { cycle, index: at });
+    });
   }
+
+  // Editing clocks, skipping or restarting moves streams on purpose; don't treat it as a clock running out.
+  $effect(() => { void search; last = new Map(); });
 
   onMount(() => {
     let frame = 0;
@@ -201,71 +277,42 @@
     };
   });
 
-  // Editing a clock re-bases the timeline; don't treat that as a clock running out.
-  $effect(() => { void durations; void start; last = null; });
-
-  // ---- roller ----
-  /** Row the user rolled to; null follows the current clock. */
-  let view = $state<number | null>(null);
-  const center = $derived(Math.min(view ?? position.index, clocks.length - 1));
-  let drum_height = $state(0);
-  let row_heights = $state<number[]>([]);
-  const pitch = $derived(Math.max(min_box.value * 1.5, ...row_heights.slice(0, clocks.length).map((h) => h ?? 0)) + min_box.value * 0.3);
-  const radius = $derived(Math.max(pitch * 1.5, drum_height / 2 - pitch / 2));
-
-  function placement(index: number) {
-    const angle = ((index - center) * pitch) / radius;
-    const hidden = Math.abs(angle) >= Math.PI / 2;
-    const clamped = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, angle));
-    const depth = Math.cos(clamped);
-    return {
-      hidden,
-      style: `transform: translateY(calc(-50% + ${radius * Math.sin(clamped)}px)) scale(${0.35 + 0.65 * depth});`
-        + `opacity: ${hidden ? 0 : 0.2 + 0.8 * depth ** 2}; z-index: ${100 - Math.abs(index - center)};`
-    };
-  }
-  const roll = (by: number) => (view = Math.max(0, Math.min(clocks.length - 1, center + by)));
-
-  let wheel_at = 0;
-  function on_wheel(event: WheelEvent) {
-    event.preventDefault();
-    if (Math.abs(event.deltaY) < 4 || Date.now() - wheel_at < 120) return;
-    wheel_at = Date.now();
-    roll(event.deltaY > 0 ? 1 : -1);
-  }
-  let touch_y: number | null = null;
-  function on_touchmove(event: TouchEvent) {
-    const y = event.touches[0]?.clientY;
-    if (y === undefined || touch_y === null) return;
-    if (Math.abs(y - touch_y) > pitch * 0.6) { roll(y < touch_y ? 1 : -1); touch_y = y; }
-  }
-
   // ---- app settings ----
-  const read_thickness = () => {
-    try { const n = Number(localStorage.getItem(PREFIX + 'line_thickness')); return n >= 1 && n <= 24 ? n : DEFAULT_THICKNESS; }
-    catch { return DEFAULT_THICKNESS; }
+  const read_number = (key: string, fallback: number, min: number, max: number) => {
+    try { const n = Number(localStorage.getItem(PREFIX + key)); return n >= min && n <= max ? n : fallback; }
+    catch { return fallback; }
   };
-  let thickness = $state(read_thickness());
+  const store = (key: string, value: string) => {
+    try { localStorage.setItem(PREFIX + key, value); } catch { /* storage blocked */ }
+  };
+  let thickness = $state(read_number('line_thickness', DEFAULT_THICKNESS, 1, 24));
+  function set_thickness(px: number) {
+    thickness = Math.max(1, Math.min(24, Math.round(px)));
+    store('line_thickness', String(thickness));
+  }
+  /** Seconds that fit across the front of the cylinder. */
+  let visible = $state(read_number('visible_seconds', DEFAULT_VISIBLE, 300, 86400));
+  function set_visible(seconds: number) {
+    visible = Math.max(300, Math.min(86400, Math.round(seconds)));
+    store('visible_seconds', String(visible));
+  }
 
   type Sound = 'ring' | 'voice';
   const read_sound = (): Sound => {
     try { return localStorage.getItem(PREFIX + 'sound') === 'voice' && voice_supported() ? 'voice' : 'ring'; }
     catch { return 'ring'; }
   };
-  /** What plays when a clock runs out: a bell, or a spoken "x timer ended, y timer starting". */
+  /** What plays when a clock runs out: a bell, or a spoken "x ended, y starting". */
   let sound = $state<Sound>(read_sound());
   function set_sound(next: Sound) {
     sound = next;
-    try { localStorage.setItem(PREFIX + 'sound', next); } catch { /* storage blocked */ }
+    store('sound', next);
     test_sound();
   }
   function test_sound() {
-    if (sound === 'voice') announce(durations[position.index], durations[(position.index + 1) % durations.length]);
-    else ring_now();
-  }
-  function set_thickness(px: number) {
-    thickness = Math.max(1, Math.min(24, Math.round(px)));
-    try { localStorage.setItem(PREFIX + 'line_thickness', String(thickness)); } catch { /* storage blocked */ }
+    const stream = streams[0], at = live[0].position.index;
+    const ended = stream.clocks[at], starting = stream.clocks[(at + 1) % stream.clocks.length];
+    void sound_only({ title: '', body: '', speech: [`${spoken_clock(ended)} ended.`, `${spoken_clock(starting)} starting.`] });
   }
   const scale_box = (factor: number) => min_box.set(Math.min(128, Math.max(24, Math.round(min_box.value * factor))));
   const theme_ids: (number | 'system')[] = [...themes.map((_, i) => i), 'system'];
@@ -277,15 +324,7 @@
 
 <Keyflow options={{ storagePrefix: PREFIX, keypathVisible: 'auto', themeId: 'system', minBox: DEFAULT_BOX, lockstep: false }}>
   <div class="app">
-    <header class="toolbar">
-      {#if editing}
-      <InputFrame frame={clock_frame}>
-        <span class="title">editing clock {center + 1}</span>
-        <StaticButton keys="escape" on_close={done_editing}>back</StaticButton>
-        <Button on_close={() => roll(-1)}>previous clock</Button>
-        <Button on_close={() => roll(1)}>next clock</Button>
-      </InputFrame>
-      {:else}
+    <header class="toolbar" inert={mode !== null}>
       <span class="title">pomodoro</span>
       {#if running}
         <Button on_close={pause}>pause</Button>
@@ -293,10 +332,7 @@
         <Button on_close={play}>{paused ? 'resume' : 'start'}</Button>
       {/if}
       <Button on_close={restart}>restart</Button>
-      <Button on_close={add_clock}>add clock</Button>
-      <Button on_close={() => edit_clocks()}>edit clocks</Button>
-      <Button on_close={() => roll(-1)}>roll up</Button>
-      <Button on_close={() => roll(1)}>roll down</Button>
+      <Button on_close={add_stream}>+stream</Button>
       <Button on_close={copy_link}>{copied ? 'copied' : 'copy link'}</Button>
       {#if permission === 'default'}
         <Button on_close={request_notifications}>allow notifications</Button>
@@ -324,6 +360,13 @@
               <Button on_close={() => scale_box(1.25)}>× 1.25</Button>
               <Button on_close={() => min_box.set(DEFAULT_BOX)}>reset size</Button>
             </div>
+            <h2>time across the cylinder</h2>
+            <div class="row">
+              <Button on_close={() => set_visible(visible / 2)}>zoom in</Button>
+              <span class="value">{describe(visible)}</span>
+              <Button on_close={() => set_visible(visible * 2)}>zoom out</Button>
+              <Button on_close={() => set_visible(DEFAULT_VISIBLE)}>reset zoom</Button>
+            </div>
             <h2>progress line thickness</h2>
             <div class="row">
               <Button on_close={() => set_thickness(thickness - 1)}>thinner</Button>
@@ -348,29 +391,61 @@
           </section>
         {/snippet}
       </SubKeyframe>
-      {/if}
     </header>
 
-    <main class="drum" bind:clientHeight={drum_height} onwheel={on_wheel}
-      ontouchstart={(e) => (touch_y = e.touches[0]?.clientY ?? null)} ontouchmove={on_touchmove} ontouchend={() => (touch_y = null)}>
-      <div class="guide" aria-hidden="true"></div>
-      {#each clocks as clock, index (clock.id)}
-        {@const place = placement(index)}
-        <div class="slot" class:hidden={place.hidden} style={place.style} bind:offsetHeight={row_heights[index]}>
-          <InputFrame frame={clock_frame}>
-            <ClockRow {index} count={clocks.length} seconds={clock.seconds} current={index === position.index}
-              editable={editing && index === center}
-              progress={index === position.index ? progress : 0} {remaining} {thickness}
-              onchange={(seconds) => set_seconds(clock.id, seconds)}
-              onremove={() => remove_clock(index)}
-              onmove={(by) => move_clock(index, by)}
-              onstarthere={() => start_here(index)}
-              onfocus={() => (view = index)}
-              onpick={() => (editing ? (view = index) : edit_clocks(index))} />
-          </InputFrame>
-        </div>
-      {/each}
-    </main>
+    <Document>
+      <div class="streams">
+        {#each streams as stream, index (stream.id)}
+          {@const place = live[index]}
+          {@const here = mode !== null && mode.stream === stream.id}
+          {@const navigating = here && mode?.kind === 'nav'}
+          <section class="stream" class:navigating bind:this={sections[stream.id]} inert={mode !== null && !here}
+            aria-label="stream {index + 1}">
+            <div class="tools" inert={here}>
+              <span class="name">stream {index + 1}</span>
+              <SubKeyframe label="config stream" presentation="inline" class="config">
+                {#snippet children(menu)}
+                  <span class="plain">clocks:</span>
+                  <Button on_close={() => { menu.exit(); add_clock(index); }}>add</Button>
+                  <Button on_close={() => { menu.exit(); open_nav(index, 'insert'); }}>insert</Button>
+                  <Button on_close={() => { menu.exit(); open_nav(index, 'delete'); }} disabled={stream.clocks.length <= 1}>delete</Button>
+                  <Button on_close={() => { menu.exit(); open_nav(index, 'edit'); }}>edit</Button>
+                  <Button on_close={() => { menu.exit(); open_nav(index, 'skip'); }}>skip_to</Button>
+                  <span class="plain">stream:</span>
+                  <Button on_close={() => { menu.exit(); remove_stream(index); }} disabled={streams.length <= 1}>remove</Button>
+                {/snippet}
+              </SubKeyframe>
+            </div>
+            <div class="stage">
+              <div class="drum" class:away={navigating}>
+                <Cylinder bind:this={cylinders[stream.id]} clocks={stream.clocks} spans={place.spans}
+                  elapsed={place.at} view={view_of(index)} {now} {visible} {thickness} />
+              </div>
+              {#if navigating && mode?.kind === 'nav'}
+                <div class="nav">
+                  <InputFrame frame={nav_frame}>
+                    <StreamNav stream={index + 1} clocks={stream.clocks} action={mode.action}
+                      current={place.position.index} offset={place.position.offset}
+                      rect_of={(id) => cylinders[stream.id]?.clock_rects().get(id)}
+                      onpick={pick} onback={close_view} />
+                  </InputFrame>
+                </div>
+              {/if}
+            </div>
+            {#if here && mode?.kind === 'edit'}
+              {@const clock_id = mode.clock}
+              {@const at = stream.clocks.findIndex((c) => c.id === clock_id)}
+              {#if at >= 0}
+                <InputFrame frame={edit_frame}>
+                  <ClockEditor stream={index + 1} index={at} clock={stream.clocks[at]}
+                    onchange={(clock) => set_clock(index, clock_id, clock)} ondone={close_view} />
+                </InputFrame>
+              {/if}
+            {/if}
+          </section>
+        {/each}
+      </div>
+    </Document>
   </div>
 </Keyflow>
 
@@ -382,8 +457,7 @@
     height: 100dvh;
   }
   .toolbar {
-    position: sticky;
-    top: 0;
+    position: relative;
     z-index: 200;
     display: flex;
     flex-wrap: wrap;
@@ -394,33 +468,38 @@
     background: var(--background);
   }
   .title { font-weight: 600; margin-right: calc(var(--min-box) * 0.2); }
-  .drum {
-    position: relative;
-    flex: 1;
-    min-height: 0;
-    overflow: hidden;
-    touch-action: none;
+  .streams {
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--min-box) * 0.35);
+    padding: calc(var(--min-box) * 0.3) 16px calc(var(--min-box) * 1.5);
   }
-  .guide {
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-    background: linear-gradient(var(--background), transparent 30%, transparent 70%, var(--background));
-    z-index: 150;
-    opacity: 0.6;
+  .stream { transition: opacity 250ms; }
+  .stream[inert] { opacity: 0.45; }
+  .tools {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: calc(var(--min-box) * 0.2) calc(var(--min-box) * 0.4);
+    padding-bottom: calc(var(--min-box) * 0.1);
   }
-  .slot {
-    position: absolute;
-    top: 50%;
-    left: 16px;
-    right: 16px;
-    max-width: calc(var(--min-box) * 22);
-    margin: 0 auto;
-    transform-origin: center center;
-    transition: transform 450ms cubic-bezier(0.2, 0.7, 0.2, 1), opacity 450ms;
+  .name { color: var(--tertiary); font-weight: 600; }
+  .plain { color: var(--tertiary); }
+  /* The stream config menu opens in place, on the same row as its trigger. */
+  .tools :global(.config) { display: contents; }
+  .tools :global(.config .subkeyframe-panel) {
+    flex: 1 1 20ch; min-width: 0; max-height: none !important; padding: 0 0 0 calc(var(--min-box) * 0.3);
+    border: 0; border-left: 2px solid var(--primary); overflow: visible;
   }
-  .slot.hidden { pointer-events: none; }
-  @media (prefers-reduced-motion: reduce) { .slot { transition: none; } }
+  .tools :global(.config [data-keyflow-scroll-viewport]) { overflow: visible; }
+  .tools :global(.config .subkeyframe-world) {
+    flex-direction: row !important; flex-wrap: wrap; align-items: center; gap: calc(var(--min-box) * 0.2) calc(var(--min-box) * 0.4) !important;
+  }
+  .tools :global(button:disabled) { opacity: 0.35; }
+  .stage { display: grid; }
+  .stage > * { grid-area: 1 / 1; min-width: 0; }
+  .drum { transition: opacity 300ms, filter 300ms; }
+  .drum.away { opacity: 0; pointer-events: none; filter: blur(2px); }
   .settings { padding: 0 16px calc(var(--min-box) * 0.5); }
   .settings h2 { font-size: 1em; font-weight: 600; margin: calc(var(--min-box) * 0.5) 0 calc(var(--min-box) * 0.15); }
   .settings .row { display: flex; flex-wrap: wrap; align-items: center; gap: calc(var(--min-box) * 0.2) calc(var(--min-box) * 0.4); }

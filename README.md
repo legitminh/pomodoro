@@ -2,17 +2,26 @@
 
 A keyboard-first pomodoro clock built with [Keyflow](https://github.com/legitminh/keyflow) and Svelte 5.
 
-Add as many clocks as you like. They run one after another in a loop: when a clock runs out, a bell rings, a notification is shown (if allowed) and the next clock starts right away. The current clock sits in the middle of a roller and its outline fills clockwise as it runs.
+Clocks run in **streams**. Each stream is a horizontal slice of a cylinder that turns as time passes: the red cursor at the front marks now, a longer clock is a wider band, and each clock's outline fills in as it runs. Streams loop on their own and don't have to line up; the cursor moves through all of them at the same rate. Drag a slice sideways (or use a horizontal wheel / shift + wheel) to look ahead or back; it eases back to now.
 
-Press **edit clocks** (or click a clock) to switch into clock editing. The toolbar's keys are inactive while you edit, and only the clock in the middle of the roller can be edited. Use previous/next clock to pick one, then set its time, **start here** (move the cycle to the start of that clock), **move up**/**move down** or **remove** it. Escape or **back** returns to the toolbar.
+A clock is a **countdown** (runs down from its time) or a **count up** (counts up and stops at its time, or runs without end if no time is set). When a clock ends, the next one in its stream starts. Announcements, rings and notifications are queued and play one at a time; if many pile up, only the latest few are kept.
+
+The toolbar starts, pauses and restarts every stream at once, and **+stream** adds one. Above each slice, **config stream** opens `clocks: add · insert · delete · edit · skip_to`:
+
+- **add** appends a clock and opens its edit view.
+- **insert**, **delete**, **edit** and **skip_to** lay the stream out as a column; pick the gap or clock. skip_to turns the stream forward to the start of that clock.
+
+Settings hold the theme, keypaths, box size, how much time fits across the cylinder, line thickness, sound and notifications.
 
 Everything is stored in the URL, so bookmark or copy the link to keep it:
 
 | param | meaning |
 | --- | --- |
-| `c` | clock durations in seconds, comma separated (`c=1680,240`) |
-| `t` | unix time in seconds the cycle started (while running) |
-| `p` | seconds into the cycle (while paused) |
+| `s` | one per stream: its clocks in seconds, comma separated. `1680` counts down, `u1680` counts up to 1680 s, `u0` counts up without end. `~n` puts the stream n seconds ahead (`s=1680,240~300`) |
+| `t` | unix time in seconds every stream started (while running) |
+| `p` | seconds elapsed (while paused) |
+
+With no parameters the page opens `?s=1680,240&s=u0`: a 28 + 4 minute countdown loop and an endless count up. Older `c=` links open as a single countdown stream.
 
 ```sh
 pnpm install
