@@ -25,7 +25,7 @@
   // Phones get a smaller first-run box so the toolbar and a stream fit on screen.
   const DEFAULT_BOX = typeof matchMedia !== 'undefined' && matchMedia('(max-width: 600px)').matches ? 32 : 40;
   const DEFAULT_THICKNESS = 3;
-  const DEFAULT_VISIBLE = 3600;
+  const DEFAULT_MIDPOINT = 1200;
   /** How long the cylinder takes to turn to a skipped-to clock. */
   const TURN_MS = typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 900;
 
@@ -294,11 +294,11 @@
     thickness = Math.max(1, Math.min(24, Math.round(px)));
     store('line_thickness', String(thickness));
   }
-  /** Seconds that fit across the front of the cylinder. */
-  let visible = $state(read_number('visible_seconds', DEFAULT_VISIBLE, 300, 86400));
-  function set_visible(seconds: number) {
-    visible = Math.max(300, Math.min(86400, Math.round(seconds)));
-    store('visible_seconds', String(visible));
+  /** Clock length halfway between the narrowest and widest clock on the cylinder. */
+  let midpoint = $state(read_number('width_midpoint_seconds', DEFAULT_MIDPOINT, 60, 86400));
+  function set_midpoint(seconds: number) {
+    midpoint = Math.max(60, Math.min(86400, Math.round(seconds)));
+    store('width_midpoint_seconds', String(midpoint));
   }
 
   type Sound = 'ring' | 'voice';
@@ -364,12 +364,12 @@
               <Button on_close={() => scale_box(1.25)}>× 1.25</Button>
               <Button on_close={() => min_box.set(DEFAULT_BOX)}>reset size</Button>
             </div>
-            <h2>time across the cylinder</h2>
+            <h2>clock widths: length halfway between narrowest and widest</h2>
             <div class="row">
-              <Button on_close={() => set_visible(visible / 2)}>zoom in</Button>
-              <span class="value">{describe(visible)}</span>
-              <Button on_close={() => set_visible(visible * 2)}>zoom out</Button>
-              <Button on_close={() => set_visible(DEFAULT_VISIBLE)}>reset zoom</Button>
+              <Button on_close={() => set_midpoint(midpoint / 2)}>× 0.5</Button>
+              <span class="value">{describe(midpoint)}</span>
+              <Button on_close={() => set_midpoint(midpoint * 2)}>× 2</Button>
+              <Button on_close={() => set_midpoint(DEFAULT_MIDPOINT)}>reset widths</Button>
             </div>
             <h2>progress line thickness</h2>
             <div class="row">
@@ -419,7 +419,7 @@
             <div class="stage">
               <div class="drum" class:away={navigating}>
                 <Cylinder bind:this={cylinders[stream.id]} clocks={stream.clocks} spans={place.spans}
-                  elapsed={place.at} view={view_of(index)} {now} {visible} {thickness} />
+                  elapsed={place.at} view={view_of(index)} {now} tau={midpoint} {thickness} />
               </div>
               {#if navigating && mode?.kind === 'nav'}
                 <div class="nav">

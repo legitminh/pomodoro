@@ -1,14 +1,16 @@
 <!--
   One slice of the clock cylinder: a stream wrapped around a turning drum, with the red cursor at
-  the front. Each clock's outline fills in up to the present moment. A horizontal wheel, shift +
-  wheel or a sideways drag turns the slice to look ahead or back; it eases back on its own.
+  the front. Each clock's outline fills in up to the present moment, and its label is printed on
+  the drum at the clock's start, curving with it; a label longer than its clock scrolls. A
+  horizontal wheel, shift + wheel or a sideways drag turns the slice to look ahead or back; it
+  eases back on its own.
 -->
 <script lang="ts">
   import { min_box } from '@legitminh/keyflow';
   import { type Clock, describe, reading } from './config';
-  import { HALF_ARC, angle_of, band_path, geometry, project, rim_path, segments, squash } from './cylinder';
+  import { HALF_ARC, band_path, geometry, layout, position, project, rim_path, segments, surface_matrix } from './cylinder';
 
-  let { clocks, spans, elapsed, view, now, visible, thickness }: {
+  let { clocks, spans, elapsed, view, now, tau, thickness }: {
     clocks: (Clock & { id: number })[];
     spans: number[];
     /** Stream time now. */
@@ -17,34 +19,35 @@
     view: number;
     /** Wall clock in ms, advancing every frame. */
     now: number;
-    /** Seconds across the visible front. */
-    visible: number;
+    /** Clock length, in seconds, halfway between the narrowest and widest clock. */
+    tau: number;
     thickness: number;
   } = $props();
 
   const uid = $props.id();
   let width = $state(0);
   let svg = $state<SVGSVGElement>();
+  let probe = $state<SVGTextElement>();
 
   const band = $derived(min_box.value * 1.9);
   const pad = $derived(min_box.value * 0.3);
   const height = $derived(band + pad * 2);
-  const g = $derived(geometry(Math.max(1, width), band, pad, visible));
+  const g = $derived(geometry(Math.max(1, width), band, pad));
+  /** No clock is wider than half the slice, so the running one is always in view; the narrowest is 8 boxes where that fits. */
+  const widest = $derived(Math.max(1, width) / 2);
+  const narrowest = $derived(Math.min(min_box.value * 8, widest * 0.5));
+  const l = $derived(layout(spans, narrowest, widest, tau));
 
-  // ---- looking ahead/back ----
+  // ---- looking ahead/back (in px along the surface) ----
   const HOLD_MS = 1400, EASE_MS = 260;
   let peek = $state(0), peek_at = $state(0);
   const peek_now = $derived(now - peek_at < HOLD_MS ? peek : peek * Math.exp(-(now - peek_at - HOLD_MS) / EASE_MS));
-  function nudge(seconds: number) {
-    peek = peek_now + seconds;
-    peek_at = Date.now();
-  }
   function on_wheel(event: WheelEvent) {
     const sideways = Math.abs(event.deltaX) > Math.abs(event.deltaY);
     if (!sideways && !event.shiftKey) return;
     event.preventDefault();
-    const px = sideways ? event.deltaX : event.deltaY;
-    nudge((px * (event.deltaMode === 1 ? 16 : 1)) / g.px_per_second);
+    peek = peek_now + (sideways ? event.deltaX : event.deltaY) * (event.deltaMode === 1 ? 16 : 1);
+    peek_at = Date.now();
   }
   let drag: { x: number; peek: number; moved: boolean } | null = null;
   function on_pointerdown(event: PointerEvent) {
@@ -57,17 +60,17 @@
     if (!drag.moved && Math.abs(dx) < 6) return;
     if (!drag.moved) (event.currentTarget as Element).setPointerCapture(event.pointerId);
     drag.moved = true;
-    peek = drag.peek - dx / g.px_per_second;
+    peek = drag.peek - dx;
     peek_at = Date.now();
   }
   const on_pointerup = () => { drag = null; peek_at = Date.now(); };
 
   // ---- drawing ----
-  const front = $derived(view + peek_now);
-  const segs = $derived(width ? segments(g, spans, front, elapsed) : []);
+  const front = $derived(position(l, view) + peek_now);
+  const segs = $derived(width ? segments(g, l, front, elapsed) : []);
   /** Screen x of the present moment; everything left of it is done. */
   const now_x = $derived.by(() => {
-    const theta = angle_of(g, elapsed, front);
+    const theta = (position(l, elapsed) - front) / g.radius;
     return theta <= -HALF_ARC ? 0 : theta >= HALF_ARC ? width : project(g, theta, 0)[0];
   });
   const gap = $derived(min_box.value * 0.06);
@@ -78,21 +81,68 @@
     return band_path(g, a + (a > -HALF_ARC ? inset : 0), b - (b < HALF_ARC ? inset : 0), inner);
   }
 
-  const glyph = (clock: Clock) => (clock.kind === 'down' ? '↓' : '↑');
-  function label(index: number, start: number, current: boolean) {
+  // ---- labels, printed on the surface one glyph at a time ----
+  type Part = { text: string; tone: 'quiet' | 'main' };
+  function label(index: number, start: number, current: boolean): Part[] {
     const clock = clocks[index];
-    if (current) return reading(clock, elapsed - start) + (clock.kind === 'up' && clock.seconds ? ` / ${describe(clock.seconds)}` : '');
-    return clock.kind === 'up' && !clock.seconds ? 'endless' : describe(clock.seconds);
+    const main = current
+      ? reading(clock, elapsed - start) + (clock.kind === 'up' && clock.seconds ? ` / ${describe(clock.seconds)}` : '')
+      : clock.kind === 'up' && !clock.seconds ? 'endless' : describe(clock.seconds);
+    return [{ text: `${index + 1} ${clock.kind === 'down' ? '↓' : '↑'} `, tone: 'quiet' }, { text: main, tone: 'main' }];
   }
-  /**
-   * Labels stick to the left of their clock's visible part, but not out where the drum turns away.
-   * The running clock's label reads just after the present moment, clear of the cursor.
-   */
-  function label_at(a: number, current: boolean) {
-    const lead = (gap * 3) / g.radius;
-    const theta = Math.max(a + lead, current ? angle_of(g, elapsed, front) + lead * 1.5 : -HALF_ARC * 0.62);
-    const [x, y] = project(g, theta, 0);
-    return { x, y, sx: squash(theta), sy: project(g, theta, 1)[1] - project(g, theta, 0)[1] };
+
+  const canvas = typeof document !== 'undefined' ? document.createElement('canvas').getContext('2d') : null;
+  /** The label font, read from the stylesheet so measuring matches drawing. */
+  const font = $derived.by(() => {
+    void min_box.value; void width;
+    if (!probe) return '';
+    const style = getComputedStyle(probe);
+    return `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+  });
+  const advances = new Map<string, number[]>();
+  /** Where each character of `text` starts and ends along the line, in px. */
+  function measure(text: string, bold: boolean) {
+    const key = `${font}|${bold}|${text}`;
+    let edges = advances.get(key);
+    if (edges) return edges;
+    edges = [0];
+    if (canvas) {
+      canvas.font = bold ? font.replace(/^(\S+) \S+/, '$1 700') : font;
+      for (let i = 1; i <= text.length; i++) edges.push(canvas.measureText(text.slice(0, i)).width);
+    } else for (let i = 1; i <= text.length; i++) edges.push(i * 9);
+    if (advances.size > 600) advances.clear();
+    advances.set(key, edges);
+    return edges;
+  }
+
+  /** A label too long for its clock scrolls: rest at the start, glide to the end, rest, and start over. */
+  const REST_MS = 1400, GLIDE_PX_PER_S = 36;
+  function scrolled(overflow: number) {
+    if (overflow <= 0) return 0;
+    const glide = (overflow / GLIDE_PX_PER_S) * 1000, cycle = REST_MS * 2 + glide;
+    const t = now % cycle;
+    return t < REST_MS ? 0 : t < REST_MS + glide ? ((t - REST_MS) / glide) * overflow : overflow;
+  }
+
+  function glyphs(seg: (typeof segs)[number]) {
+    const parts = label(seg.index, seg.start, seg.current);
+    const text = parts.map((part) => part.text).join('');
+    const edges = measure(text, seg.current);
+    const inset = gap + min_box.value * 0.22;
+    const room = seg.width - inset * 2;
+    const left = seg.s0 + inset - scrolled(edges[text.length] - room);
+    const out: { key: number; char: string; tone: Part['tone']; transform: string }[] = [];
+    let i = 0;
+    for (const part of parts) {
+      for (const char of part.text) {
+        const at = i++;
+        if (char === ' ') continue;
+        const theta = (left + (edges[at] + edges[at + 1]) / 2 - front) / g.radius;
+        if (Math.abs(theta) > HALF_ARC) continue;
+        out.push({ key: at, char, tone: part.tone, transform: surface_matrix(g, theta, 0) });
+      }
+    }
+    return out;
   }
 
   /** Where each clock is on screen (its occurrence nearest the front), for animating out of the drum. */
@@ -149,15 +199,15 @@
         {/each}
       </defs>
 
+      <text class="label probe" bind:this={probe}>0</text>
       <path class="surface" d={band_path(g, -HALF_ARC, HALF_ARC, band)} />
       {#each segs as seg (seg.key)}
         {@const d = shape(seg.a, seg.b)}
-        {@const at = label_at(seg.a, seg.current)}
         <path class="body" class:current={seg.current} {d} />
-        <g clip-path="url(#clip-{uid}-{seg.key})">
-          <text class="label" class:current={seg.current} transform="translate({at.x} {at.y}) scale({at.sx} {at.sy})">
-            <tspan class="number">{seg.index + 1}</tspan><tspan class="glyph" dx="0.5em">{glyph(clocks[seg.index])}</tspan><tspan dx="0.35em">{label(seg.index, seg.start, seg.current)}</tspan>
-          </text>
+        <g class="label" class:current={seg.current} clip-path="url(#clip-{uid}-{seg.key})">
+          {#each glyphs(seg) as glyph (glyph.key)}
+            <text class={glyph.tone} transform={glyph.transform}>{glyph.char}</text>
+          {/each}
         </g>
         <path class="track" {d} stroke-width={thickness} />
       {/each}
@@ -191,13 +241,15 @@
   .body { fill: color-mix(in srgb, var(--tertiary) 12%, var(--background)); }
   .body.current { fill: color-mix(in srgb, var(--primary) 14%, var(--background)); }
   .label {
-    fill: var(--tertiary);
-    font-size: 0.8em;
+    font-size: 0.85em;
     font-variant-numeric: tabular-nums;
-    dominant-baseline: central;
   }
-  .label.current { fill: var(--primary); font-weight: 600; font-size: 0.95em; }
-  .label .number, .label .glyph { fill: var(--tertiary); font-weight: 400; }
+  .label text { text-anchor: middle; dominant-baseline: central; }
+  .label .quiet { fill: var(--tertiary); }
+  .label .main { fill: color-mix(in srgb, var(--primary) 70%, var(--tertiary)); }
+  .label.current { font-weight: 700; }
+  .label.current .main { fill: var(--primary); }
+  .probe { visibility: hidden; }
   .track { fill: none; stroke: var(--tertiary); stroke-opacity: 0.45; stroke-linejoin: round; }
   .done { fill: none; stroke: var(--primary); stroke-linejoin: round; }
   .shade { pointer-events: none; }
