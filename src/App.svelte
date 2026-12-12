@@ -2,7 +2,7 @@
   import { onMount, tick as settle } from 'svelte';
   import {
     Keyflow, Document, Button, SubKeyframe, InputFrame, create_input_frame, input_frame_manager,
-    keypath_visibility, min_box, set_theme_id, state_theme, themes
+    keypath_visibility, key_presets, min_box, set_theme_id, state_theme, themes
   } from '@legitminh/keyflow';
   import '@legitminh/keyflow/styles.css';
   import Cylinder from './Cylinder.svelte';
@@ -18,6 +18,10 @@
   import { create_announcer, type Entry } from './announcer';
 
   const PREFIX = 'pomodoro:';
+  const KEYS = key_presets.default;
+  /** Paging keeps the same keys whatever else is on the page: j/k when the pool has them, else 1/2. */
+  const SCROLL_KEYS = KEYS.includes('j') && KEYS.includes('k') ? { down: 'j', up: 'k' }
+    : KEYS.includes('1') && KEYS.includes('2') ? { down: '1', up: '2' } : { down: KEYS[0], up: KEYS[1] };
   // Phones get a smaller first-run box so the toolbar and a stream fit on screen.
   const DEFAULT_BOX = typeof matchMedia !== 'undefined' && matchMedia('(max-width: 600px)').matches ? 32 : 40;
   const DEFAULT_THICKNESS = 3;
@@ -322,7 +326,7 @@
   const theme_label = (id: number) => themes[id].colorScheme ?? themes[id].name;
 </script>
 
-<Keyflow options={{ storagePrefix: PREFIX, keypathVisible: 'auto', themeId: 'system', minBox: DEFAULT_BOX, lockstep: false }}>
+<Keyflow options={{ keys: [...KEYS], storagePrefix: PREFIX, keypathVisible: 'auto', themeId: 'system', minBox: DEFAULT_BOX, lockstep: false }}>
   <div class="app">
     <header class="toolbar" inert={mode !== null}>
       <span class="title">pomodoro</span>
@@ -393,7 +397,7 @@
       </SubKeyframe>
     </header>
 
-    <Document>
+    <Document scrollKeys={SCROLL_KEYS}>
       <div class="streams">
         {#each streams as stream, index (stream.id)}
           {@const place = live[index]}
