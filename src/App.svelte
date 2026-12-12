@@ -403,18 +403,14 @@
             aria-label="stream {index + 1}">
             <div class="tools" inert={here}>
               <span class="name">stream {index + 1}</span>
-              <SubKeyframe label="config stream" presentation="inline" class="config">
-                {#snippet children(menu)}
-                  <span class="plain">clocks:</span>
-                  <Button on_close={() => { menu.exit(); add_clock(index); }}>add</Button>
-                  <Button on_close={() => { menu.exit(); open_nav(index, 'insert'); }}>insert</Button>
-                  <Button on_close={() => { menu.exit(); open_nav(index, 'delete'); }} disabled={stream.clocks.length <= 1}>delete</Button>
-                  <Button on_close={() => { menu.exit(); open_nav(index, 'edit'); }}>edit</Button>
-                  <Button on_close={() => { menu.exit(); open_nav(index, 'skip'); }}>skip_to</Button>
-                  <span class="plain">stream:</span>
-                  <Button on_close={() => { menu.exit(); remove_stream(index); }} disabled={streams.length <= 1}>remove</Button>
-                {/snippet}
-              </SubKeyframe>
+              <span class="plain">clocks:</span>
+              <Button on_close={() => add_clock(index)}>add</Button>
+              <Button on_close={() => open_nav(index, 'insert')}>insert</Button>
+              <Button on_close={() => open_nav(index, 'delete')} disabled={stream.clocks.length <= 1}>delete</Button>
+              <Button on_close={() => open_nav(index, 'edit')}>edit</Button>
+              <Button on_close={() => open_nav(index, 'skip')}>skip_to</Button>
+              <span class="plain">stream:</span>
+              <Button on_close={() => remove_stream(index)} disabled={streams.length <= 1}>remove</Button>
             </div>
             <div class="stage">
               <div class="drum" class:away={navigating}>
@@ -485,16 +481,6 @@
   }
   .name { color: var(--tertiary); font-weight: 600; }
   .plain { color: var(--tertiary); }
-  /* The stream config menu opens in place, on the same row as its trigger. */
-  .tools :global(.config) { display: contents; }
-  .tools :global(.config .subkeyframe-panel) {
-    flex: 1 1 20ch; min-width: 0; max-height: none !important; padding: 0 0 0 calc(var(--min-box) * 0.3);
-    border: 0; border-left: 2px solid var(--primary); overflow: visible;
-  }
-  .tools :global(.config [data-keyflow-scroll-viewport]) { overflow: visible; }
-  .tools :global(.config .subkeyframe-world) {
-    flex-direction: row !important; flex-wrap: wrap; align-items: center; gap: calc(var(--min-box) * 0.2) calc(var(--min-box) * 0.4) !important;
-  }
   .tools :global(button:disabled) { opacity: 0.35; }
   .stage { display: grid; }
   .stage > * { grid-area: 1 / 1; min-width: 0; }
